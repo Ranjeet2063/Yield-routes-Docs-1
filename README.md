@@ -535,3 +535,10 @@ Documentation, diagrams, and examples in this repository may be freely used, mod
 **Last Updated**: January 2025  
 **Maintained by**: YieldRoutes Core Team  
 **Questions?**: Open a [GitHub Discussion](https://github.com/YOUR_ORG/.github/discussions) or join us in [Discord](https://discord.gg/YOUR_DISCORD)
+
+## API Reference
+
+- [Pools API](docs/api/pools.md)
+- [Oracle API](docs/api/oracle.md)
+- [Route API](docs/api/route.md)
+- [Vault API](docs/api/vault.md)
