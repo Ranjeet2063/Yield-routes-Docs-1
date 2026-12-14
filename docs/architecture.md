@@ -15,6 +15,85 @@ benefit from             benefit from
 better execution         auto-compounding
 ```
 
+## Inter-Contract Communication Architecture
+
+The four Soroban contracts interact with each other, registered AMM pools, and off-chain backend services as shown below:
+
+```mermaid
+flowchart TB
+    User([User / Trader / LP])
+    Backend([Backend Cron & Relayer<br/>stellar.service.ts])
+    Reporter([Authorized Price Reporters])
+
+    subgraph Soroban["YieldRoutes Soroban Contracts"]
+        RA[RouteAggregator]
+        YV[YieldVault<br/>SEP-56 / yrUSDC]
+        FD[FeeDistributor]
+        PO[PriceOracle<br/>1h TWAP]
+    end
+
+    AMM[Registered AMM Pools<br/>StableSwap]
+    Treasury([Treasury])
+    LPRewards([LP Rewards Pool])
+
+    User -->|get_best_route / execute_route| RA
+    User -->|deposit / mint / withdraw / redeem| YV
+    RA -->|swap_a_for_b / quote_a_for_b| AMM
+    RA -->|protocol fee| FD
+    FD -->|50% fee| Treasury
+    FD -->|30% fee via harvest| YV
+    FD -->|20% fee| LPRewards
+    Reporter -->|submit_price| PO
+    Backend -->|harvestVault / submit_price| YV
+    Backend -->|submit_price| PO
+    YV -.->|reads TWAP / latest price| PO
+    RA -.->|future slippage guard| PO
+```
+
+## Contract Roles & Responsibilities
+
+| Contract | Role | Key Responsibilities | Source & Reference |
+|----------|------|----------------------|--------------------|
+| **RouteAggregator** | Swap Router | Discovers optimal routes across registered Soroban AMM pools, generates time-bounded quotes (`QUOTE_TTL_SECONDS = 60`), deducts protocol fees (capped at 100 bps), and enforces `min_out` slippage protection. | [`route-aggregator/src/lib.rs`](https://github.com/Yield-routes/yield-routes-contracts/blob/main/contracts/route-aggregator/src/lib.rs) · [Contract Ref](./contracts.md#routeaggregator) |
+| **YieldVault** | SEP-56 Tokenized Vault | Accepts underlying asset deposits (e.g., USDC), mints `yrUSDC` share tokens (SEP-41), accrues yield via `harvest()` without diluting shares, and protects against inflation attacks using a `10^7` virtual shares offset. | [`yield-vault/src/lib.rs`](https://github.com/Yield-routes/yield-routes-contracts/blob/main/contracts/yield-vault/src/lib.rs) · [Contract Ref](./contracts.md#yieldvault-sep-56-tokenized-vault-standard) |
+| **FeeDistributor** | Protocol Fee Splitter | Accumulates protocol fees and distributes them once per 24-hour epoch: 50% to Treasury, 30% to `YieldVault` (compounded as yield), and 20% to the LP Rewards pool. | [`fee-distributor/src/lib.rs`](https://github.com/Yield-routes/yield-routes-contracts/blob/main/contracts/fee-distributor/src/lib.rs) · [Contract Ref](./contracts.md#feedistributor) |
+| **PriceOracle** | TWAP Price Feed | Maintains a whitelist of authorized reporters, ingests `10^9`-scaled price samples, prunes samples older than `TWAP_WINDOW_SECONDS = 3600` (max 20 samples), and exposes rolling 1-hour TWAP and latest spot prices. | [`price-oracle/src/lib.rs`](https://github.com/Yield-routes/yield-routes-contracts/blob/main/contracts/price-oracle/src/lib.rs) · [Contract Ref](./contracts.md#priceoracle) |
+
+**Backend Integration**: Off-chain scheduling and Soroban transaction submission are handled in [`yield-routes-backend/src/services/stellar.service.ts`](https://github.com/Yield-routes/yield-routes-backend/blob/main/src/services/stellar.service.ts).
+
+## Full Swap Lifecycle (Sequence Diagram)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant RA as RouteAggregator
+    participant AMM as Registered AMM Pool
+    participant FD as FeeDistributor / Fee Collector
+
+    User->>RA: get_best_route(token_in, token_out, amount_in, max_hops)
+    RA->>AMM: quote_a_for_b(amount_in)
+    AMM-->>RA: expected_out
+    RA-->>User: RouteQuote { quote_id, expected_out, valid_until: now + 60s }
+
+    User->>RA: execute_route(sender, quote_id, min_out)
+    Note over RA: Verify block.timestamp <= valid_until
+    RA->>User: Pull amount_in (token_in)
+    RA->>FD: Transfer protocol_fee (amount_in * protocol_fee_bps / 10000)
+    RA->>AMM: swap_a_for_b(net_amount_in, min_out)
+    AMM-->>RA: actual_out (token_out)
+    Note over RA: Enforce actual_out >= min_out (SlippageExceeded otherwise)
+    RA->>User: Transfer actual_out (token_out)
+    RA-->>User: SwapResult { amount_in, amount_out, fee_paid }
+```
+
+## Token Flows
+
+1. **Swap Flow**: `User` → `RouteAggregator` (pulls `amount_in`, deducts `protocol_fee_bps` → `FeeDistributor`) → `Registered AMM Pool` (`swap_a_for_b`) → `User` (receives `token_out` ≥ `min_out`).
+2. **Deposit Flow**: `User` → `YieldVault.deposit(assets, receiver, from)` → transfers underlying asset into vault → mints `yrUSDC` shares to `receiver` using `assets * (total_supply + 10^7) / (total_assets + 1)`.
+3. **Harvest Flow**: `Admin / Backend` → `YieldVault.harvest(gross_yield)` → deducts performance fee → adds net yield to `total_assets` (share supply unchanged, increasing `share_price` for all `yrUSDC` holders).
+4. **Fee Distribution Flow**: `Anyone` → `FeeDistributor.distribute(amount)` (once per 24h epoch) → splits accumulated fees: **50%** → `Treasury`, **30%** → `YieldVault.harvest()`, **20%** → `LP Rewards Pool`.
+
 ## Route Aggregation: How Quotes Work
 
 ```
